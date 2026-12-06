@@ -12,7 +12,9 @@ import (
 
 // archiveLogger returns a logger that writes terminal output to a temp file and archives to a
 // temp directory, plus readers for both.
-func archiveLogger(t *testing.T, mode io.LogMode) (*io.StandardLogger, func() string, func() string) {
+func archiveLogger(
+	t *testing.T, mode io.LogMode, opts ...io.LoggerOptions,
+) (*io.StandardLogger, func() string, func() string) {
 	t.Helper()
 	dir := t.TempDir()
 	out, err := os.CreateTemp(dir, "out")
@@ -22,12 +24,12 @@ func archiveLogger(t *testing.T, mode io.LogMode) (*io.StandardLogger, func() st
 	t.Cleanup(func() { _ = out.Close() })
 
 	archiveDir := filepath.Join(dir, "archive")
-	logger := io.NewLogger(
+	logger := io.NewLogger(append([]io.LoggerOptions{
 		io.WithMode(mode),
 		io.WithOutput(out),
 		io.WithArchiveDirectory(archiveDir),
 		io.WithArchiveID("test"),
-	)
+	}, opts...)...)
 
 	readOut := func() string {
 		data, rErr := os.ReadFile(out.Name())

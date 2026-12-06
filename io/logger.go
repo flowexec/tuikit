@@ -2,6 +2,7 @@ package io
 
 import (
 	"fmt"
+	stdio "io"
 	"os"
 	"sync"
 	"time"
@@ -31,6 +32,12 @@ type StandardLogger struct {
 	outFile        *os.File
 	outWriter      *colorprofile.Writer // color-profile-aware writer for styled output
 	exitFunc       func(msg string, args ...any)
+
+	// out and archiveOut are the only paths to outFile and archiveFile, so a redactor set with
+	// WithRedactor sees every byte the logger emits.
+	redactor   func(string) string
+	out        stdio.Writer
+	archiveOut stdio.Writer
 
 	// modeMu guards the mode field. Std{Out,Err}Writer temporarily flip the mode on every
 	// write, so a command's stdout and stderr (copied by os/exec in separate goroutines) can
@@ -66,6 +73,15 @@ func WithOutput(file *os.File) LoggerOptions {
 	}
 }
 
+// WithRedactor sets a function applied to everything the logger writes, to the output and to the
+// archive, after formatting. It receives each complete log entry or Print call and returns the
+// text to write, e.g. with secret values masked. It must be safe for concurrent use.
+func WithRedactor(redact func(string) string) LoggerOptions {
+	return func(logger *StandardLogger) {
+		logger.redactor = redact
+	}
+}
+
 func WithArchiveDirectory(path string) LoggerOptions {
 	return func(logger *StandardLogger) {
 		logger.archiveDir = path
@@ -88,8 +104,9 @@ func WithArchiveRetention(policy RetentionPolicy) LoggerOptions {
 
 func setupArchive(logger *StandardLogger) {
 	archiveFile := NewArchiveLogFile(logger.archiveDir, logger.archiveID)
+	logger.archiveOut = newRedactWriter(archiveFile, logger.redactor)
 	archiveHandler := log.NewWithOptions(
-		archiveFile,
+		logger.archiveOut,
 		log.Options{
 			ReportTimestamp: true,
 			ReportCaller:    false,
@@ -130,10 +147,13 @@ func NewLogger(opts ...LoggerOptions) *StandardLogger {
 	for _, opt := range opts {
 		opt(logger)
 	}
-	stdOutHandler := log.NewWithOptions(logger.outFile, log.Options{Level: log.InfoLevel, ReportCaller: false})
+	logger.out = newRedactWriter(logger.outFile, logger.redactor)
+	stdOutHandler := log.NewWithOptions(logger.out, log.Options{Level: log.InfoLevel, ReportCaller: false})
 	applyHumanReadableFormat(stdOutHandler, logger.theme, logger.mode, logger.outFile)
 	logger.outHandler = stdOutHandler
+	// Detect the profile from the file itself; the redacting wrapper would read as a non-terminal.
 	logger.outWriter = colorprofile.NewWriter(logger.outFile, os.Environ())
+	logger.outWriter.Forward = logger.out
 
 	if logger.archiveDir != "" {
 		setupArchive(logger)
@@ -215,22 +235,22 @@ func (l *StandardLogger) SetLevel(level int) {
 }
 
 func (l *StandardLogger) Print(data string) {
-	_, err := fmt.Fprint(l.outFile, ""+data)
+	_, err := fmt.Fprint(l.out, ""+data)
 	if err != nil {
 		panic(err)
 	}
-	if l.archiveFile != nil {
-		_, _ = fmt.Fprint(l.archiveFile, data)
+	if l.archiveOut != nil {
+		_, _ = fmt.Fprint(l.archiveOut, data)
 	}
 }
 
 func (l *StandardLogger) Println(data string) {
-	_, err := fmt.Fprintln(l.outFile, ""+data)
+	_, err := fmt.Fprintln(l.out, ""+data)
 	if err != nil {
 		panic(err)
 	}
-	if l.archiveFile != nil {
-		_, _ = fmt.Fprintln(l.archiveFile, data)
+	if l.archiveOut != nil {
+		_, _ = fmt.Fprintln(l.archiveOut, data)
 	}
 }
 
@@ -648,7 +668,7 @@ func (l *StandardLogger) BeginGroup(name string) {
 		// broken one.
 		l.groupDepth++
 		if l.groupDepth == 1 {
-			_, _ = fmt.Fprintf(l.outFile, "::group::%s\n", escapeWorkflowData(name))
+			_, _ = fmt.Fprintf(l.out, "::group::%s\n", escapeWorkflowData(name))
 		}
 		return
 	}
@@ -674,6 +694,6 @@ func (l *StandardLogger) EndGroup() {
 	}
 	l.groupDepth--
 	if l.groupDepth == 0 {
-		_, _ = fmt.Fprintln(l.outFile, "::endgroup::")
+		_, _ = fmt.Fprintln(l.out, "::endgroup::")
 	}
 }
